@@ -225,6 +225,13 @@ void test("registers the workflow tool, command, and conditional skill", async (
   assert.equal("workflow" in WORKFLOW_TOOL_PARAMETERS.properties, false);
   assert.deepEqual(WORKFLOW_TOOL_PARAMETERS.required, ["name"]);
   assert.equal("args" in WORKFLOW_TOOL_PARAMETERS.properties, true);
+  // budget must advertise its shape. As an untyped `Unknown` it reached
+  // validateBudget as a string through MCP clients that serialise unshaped
+  // parameters, so every budgeted launch failed with "budget must be an
+  // object" and run budgets could not be set through the tool at all.
+  const budgetSchema = WORKFLOW_TOOL_PARAMETERS.properties.budget as { type?: string; properties?: Record<string, unknown> };
+  assert.equal(budgetSchema.type, "object");
+  assert.deepEqual(Object.keys(budgetSchema.properties ?? {}), ["tokens", "costUsd", "durationMs", "agentLaunches"]);
   await assert.rejects(tool.execute("id", { name: "missing-source" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_SYNTAX");
   await assert.rejects(tool.execute("id", { name: "both", script: "return true", scriptPath: "missing.js" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_METADATA");
   await assert.rejects(tool.execute("id", { name: " ", script: "return true" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_METADATA");

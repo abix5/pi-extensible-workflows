@@ -11,6 +11,8 @@ export function createLiveSessionHandoff(): LiveSessionHandoff {
   let resume: Promise<void> | undefined;
   let resolveResume: (() => void) | undefined;
   let request: Promise<void> | undefined;
+  let releaseNotice: Promise<void> | undefined;
+  let notifyRelease: (() => void) | undefined;
 
   const waitForBoundary = (): Promise<void> => {
     if (!turnActive) return Promise.resolve();
@@ -30,6 +32,11 @@ export function createLiveSessionHandoff(): LiveSessionHandoff {
     resolveTakeover = undefined;
   };
   const isReleased = (): boolean => state === "completed";
+  const releaseNotified = (): Promise<void> => {
+    if (isReleased()) return Promise.resolve();
+    releaseNotice ??= new Promise<void>((resolve) => { notifyRelease = resolve; });
+    return releaseNotice;
+  };
 
   return {
     get state() { return state; },
@@ -49,15 +56,28 @@ export function createLiveSessionHandoff(): LiveSessionHandoff {
         if (isReleased()) return;
         state = "herdr-running";
         try {
-          await launch();
+          // The launch owns the session for as long as the thing it opened lives, and that
+          // thing can outlive every reason to wait for it: a pane keeps the transcript until
+          // it closes. Release is how ownership is given up, and it has a person behind it —
+          // the Pi session that asked for the stop is suspended inside the command handler
+          // that opened this takeover. So a released handoff answers its caller immediately
+          // and leaves the launch to finish its own release, whenever the pane answers; its
+          // late failure is observed here, because nobody is left to receive it.
+          const settlement = launch().then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+          const outcome = await Promise.race([settlement, releaseNotified().then(() => undefined)]);
+          if (outcome === undefined) return;
+          if (!outcome.ok) throw outcome.error;
         } finally {
-          if (!takenOver) {
-            state = "returning-local";
-            resolveTakeover?.();
-            resolveTakeover = undefined;
+          if (!isReleased()) {
+            if (!takenOver) {
+              state = "returning-local";
+              resolveTakeover?.();
+              resolveTakeover = undefined;
+            }
+            resolveResume?.();
+            resolveResume = undefined;
+            state = "completed";
           }
-          resolveResume?.();
-          state = "completed";
         }
       })();
       return request;
@@ -67,6 +87,8 @@ export function createLiveSessionHandoff(): LiveSessionHandoff {
     waitForResume() { return resume ?? Promise.resolve(); },
     release() {
       state = "completed";
+      notifyRelease?.();
+      notifyRelease = undefined;
       finishBoundary();
       resolveTakeover?.();
       resolveTakeover = undefined;

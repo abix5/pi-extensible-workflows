@@ -68,16 +68,17 @@ export function createLiveSessionHandoff(): LiveSessionHandoff {
           if (outcome === undefined) return;
           if (!outcome.ok) throw outcome.error;
         } finally {
-          if (!isReleased()) {
-            if (!takenOver) {
-              state = "returning-local";
-              resolveTakeover?.();
-              resolveTakeover = undefined;
-            }
-            resolveResume?.();
-            resolveResume = undefined;
-            state = "completed";
+          // A released handoff passes through here too, and must: `release` already
+          // resolved and cleared both waiters, so every step below is a no-op on it and
+          // the terminal state it lands on is the one it already had.
+          if (!takenOver) {
+            state = "returning-local";
+            resolveTakeover?.();
+            resolveTakeover = undefined;
           }
+          resolveResume?.();
+          resolveResume = undefined;
+          state = "completed";
         }
       })();
       return request;

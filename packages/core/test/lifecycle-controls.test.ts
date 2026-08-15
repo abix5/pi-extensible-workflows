@@ -355,6 +355,44 @@ void test("workflow_stop settles when it lands on a finished agent's wedged tear
   const persisted = await new RunStore(home, "session", runId, home).load();
   assert.ok(["stopped", "completed"].includes(persisted.run.state), `run must reach a terminal state, saw ${persisted.run.state}`);
 });
+void test("workflow_stop settles while an agent's session is still being created", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-stop-acquisition-"));
+  const tools: Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }> = [];
+  let creating!: () => void;
+  const creationStarted = new Promise<void>((resolve) => { creating = resolve; });
+  let release!: (session: TestPiSession) => void;
+  const held = new Promise<TestPiSession>((resolve) => { release = resolve; });
+  let aborts = 0;
+  let disposals = 0;
+  // Creating the session is the runner's first wait, and it is taken before the runner owns
+  // anything it could stop: a transport reaching a pane, a daemon, or a remote host can stay
+  // in it indefinitely. Stop is a person waiting at a prompt behind that wait.
+  const createSession = async (): Promise<TestPiSession> => { creating(); return held; };
+  let start: ((event: unknown, ctx: unknown) => Promise<void>) | undefined;
+  workflowExtension(testExtensionApi({ registerTool(tool: (typeof tools)[number]) { tools.push(tool); }, registerCommand() {}, on(name: string, handler: unknown) { if (name === "session_start") start = handler as typeof start; }, sendMessage() {}, getThinkingLevel: () => "medium", getActiveTools: () => ["workflow"] }), home, async () => {}, testTransport(createSession));
+  const workflow = tools.find(({ name }) => name === "workflow");
+  const stop = tools.find(({ name }) => name === "workflow_stop");
+  assert.ok(workflow && stop && start);
+  const context = { cwd: home, hasUI: false, model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } };
+  await start({}, context);
+  const running = await workflow.execute("id", { name: "acquisition-stop", script: "return await agent('wait');" }, new AbortController().signal, undefined, context) as { content: [{ text: string }] };
+  const runId = (JSON.parse(running.content[0].text) as { runId: string }).runId;
+  await creationStarted;
+  const stopping = stop.execute("id", { runId }).then(() => "stopped", (error: unknown) => `failed: ${String(error)}`);
+  let watchdog: NodeJS.Timeout | undefined;
+  const outcome = await Promise.race([stopping, new Promise<string>((resolve) => { watchdog = setTimeout(() => { resolve("hung"); }, 5_000); })]);
+  clearTimeout(watchdog);
+  assert.equal(outcome, "stopped", "workflow_stop must not wait for a session that is still being created");
+  const persisted = await new RunStore(home, "session", runId, home).load();
+  assert.equal(persisted.run.state, "stopped");
+  assert.deepEqual(persisted.run.agents.map(({ state }) => state), ["cancelled"]);
+  // The session arrives after the attempt that asked for it is gone, so nobody else can
+  // close it and nobody may close it twice.
+  release({ sessionId: "late-acquisition-session", messages: [], getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }), prompt: async () => { assert.fail("a session created after cancellation must not be prompted"); }, steer: async () => {}, abort: async () => { aborts += 1; }, dispose: () => { disposals += 1; } });
+  await waitForIssue105(() => disposals > 0);
+  await new Promise<void>((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual({ aborts, disposals }, { aborts: 1, disposals: 1 }, "a session that arrives after cancellation is cleaned up exactly once");
+});
 void test("cold resume does not duplicate the phase recorded before interruption", async () => {
   type Tool = { name: string; execute: (...args: unknown[]) => Promise<unknown> };
   const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-phase-cold-resume-"));

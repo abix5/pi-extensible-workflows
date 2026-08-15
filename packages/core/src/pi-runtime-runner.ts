@@ -157,6 +157,11 @@ async function withTimeout(work: Promise<{ assistant?: WorkflowAgentMessage }>, 
   // The turn is already running when this function is entered, so a signal that fired
   // first is not a reason to walk away untidily: an abandoned turn keeps whatever the
   // session handed it to running, with nobody left to stop it.
+  // Every exit below may be taken before the race observes `work`, and a turn asked to
+  // stop commonly fails on the way out; an unobserved rejection reaches the host as an
+  // unhandledRejection and takes the whole process down. The race still sees the original
+  // rejection, so this observes the failure without owning it.
+  void work.catch(() => undefined);
   const state = { interrupted: signal.aborted };
   const timeout = timeoutMs === undefined || timeoutMs === null ? new Promise<never>(() => undefined) : new Promise<never>((_, reject) => {
     timer = setTimeout(() => { state.interrupted = true; reject(new WorkflowError("AGENT_TIMEOUT", "Agent attempt timed out")); }, timeoutMs);

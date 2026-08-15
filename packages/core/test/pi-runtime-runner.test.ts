@@ -422,3 +422,22 @@ void test("Pi runtime runner keeps a finished result when a stop lands on finali
   assert.equal(outcome, `value: ${JSON.stringify("done")}`, "a stop during finalization must not wait for a teardown that never finishes");
   assert.equal(disposals, 1);
 });
+void test("Pi runtime runner observes a turn that fails after cancellation has answered", async () => {
+  const unhandled: string[] = [];
+  const record = (error: unknown): void => { unhandled.push(String(error)); };
+  let failTurn: (error: Error) => void = () => undefined;
+  // The turn is already running when Stop lands, and asking the session to stop is what
+  // makes it fail: the attempt is answered by then, so nothing is left waiting on it.
+  const session = sessionFor(() => new Promise<WorkflowAgentTurnResult>((_, reject) => { failTurn = reject; }), {
+    abort: async () => { failTurn(new Error("late prompt rejection")); },
+  });
+  const { runner, controller } = runnerFor(session);
+  process.on("unhandledRejection", record);
+  try {
+    const running = runner.run(requestFor(controller.signal, { onControl: async () => { controller.abort(); } }));
+    await assert.rejects(running, (error: unknown) => error instanceof Error && "code" in error && (error as { code?: unknown }).code === "CANCELLED");
+    // An unobserved rejection is only reported once the microtask queue has drained.
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  } finally { process.off("unhandledRejection", record); }
+  assert.deepEqual(unhandled, [], "a turn that fails after its attempt was cancelled must not reach the host unhandled");
+});

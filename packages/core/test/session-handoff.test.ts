@@ -72,6 +72,51 @@ void test("live session handoff observes each event alias and settles waiters af
   }
 });
 
+void test("a released handoff settles its caller and leaves the launch to give ownership back", async () => {
+  const handoff = createLiveSessionHandoff();
+  handoff.observe({ type: "turn_started" });
+  let finishPane!: () => void;
+  const paneClosed = new Promise<void>((resolve) => { finishPane = resolve; });
+  const ownership: string[] = [];
+  const opening = handoff.request(async () => {
+    handoff.takeover();
+    try { await paneClosed; } finally { ownership.push("resumed"); }
+  });
+  handoff.observe({ type: "turn_end" });
+  const resumed = handoff.waitForResume();
+  await handoff.waitForTakeover();
+  handoff.release("run stopped");
+  await opening;
+  await resumed;
+  assert.deepEqual(ownership, [], "release answers the caller without taking ownership back behind the launch");
+  assert.equal(handoff.state, "completed");
+  finishPane();
+  await paneClosed;
+  await Promise.resolve();
+  assert.deepEqual(ownership, ["resumed"], "the launch still gives ownership back, exactly once");
+  assert.equal(handoff.state, "completed");
+  assert.equal(handoff.transferred, true);
+});
+
+void test("a launch that fails after its handoff was released is observed, not thrown at nobody", async () => {
+  const unhandled: unknown[] = [];
+  const observeUnhandled = (error: unknown): void => { unhandled.push(error); };
+  process.on("unhandledRejection", observeUnhandled);
+  try {
+    const handoff = createLiveSessionHandoff();
+    let failPane!: (error: unknown) => void;
+    const paneClosed = new Promise<void>((_, reject) => { failPane = reject; });
+    const opening = handoff.request(async () => { handoff.takeover(); await paneClosed; });
+    await handoff.waitForTakeover();
+    handoff.release("run stopped");
+    await opening;
+    failPane(new Error("pane died after the stop"));
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(unhandled, []);
+    assert.equal(handoff.state, "completed");
+  } finally { process.off("unhandledRejection", observeUnhandled); }
+});
+
 void test("duplicate handoff requests share one launch and settle together", async () => {
   const handoff = createLiveSessionHandoff();
   let launches = 0;

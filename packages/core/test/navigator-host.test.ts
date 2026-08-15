@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { executeCommand, testExtensionApi } from "./support.js";
+import { executeCommand, testExtensionApi, waitForIssue105 } from "./support.js";
 import workflowExtension, { agentActionLabels, createLaunchSnapshot, DEFAULT_SETTINGS, formatAgentDetail, formatNavigatorDashboard, formatNavigatorRun, formatWorkflowPhaseDashboard, registerWorkflowExtension, RunStore, openWorkflowArtifact, WorkflowError, WORKFLOW_BLOCKED_EVENT } from "../src/index.js";
 import { testTransport, type TestPiSession } from "./test-transport.js";
 
@@ -223,6 +223,104 @@ void test("host cancellation releases a navigator handoff", async () => {
   await assert.rejects(running, (error: unknown) => error instanceof WorkflowError && error.code === "CANCELLED");
   assert.equal(actionFinished, true);
   assert.equal(handoffLaunched, false);
+});
+void test("workflow_stop settles a live takeover whose pane never finishes", { timeout: 30_000 }, async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-navigator-handoff-stop-"));
+  let listener: ((event: import("../src/types.js").WorkflowAgentSessionEvent) => void) | undefined;
+  let releasePrompt!: () => void;
+  let markPromptStarted!: () => void;
+  let markTakenOver!: () => void;
+  const promptGate = new Promise<void>((resolve) => { releasePrompt = resolve; });
+  const promptStarted = new Promise<void>((resolve) => { markPromptStarted = resolve; });
+  const takenOver = new Promise<void>((resolve) => { markTakenOver = resolve; });
+  let failPane!: (error: unknown) => void;
+  // The pane owns the transcript for as long as it lives, and a pane that never answers is
+  // the whole point: Stop must settle against it, not behind it.
+  const paneClosed = new Promise<void>((_, reject) => { failPane = reject; });
+  const message = { role: "assistant" as const, content: [{ type: "text" as const, text: "done" }] };
+  const messages = [message];
+  const ownership: string[] = [];
+  let promptAborted = false;
+  const createSession = async (): Promise<TestPiSession> => ({
+    sessionId: "handoff-stop-session",
+    sessionFile: "/sessions/handoff-stop.jsonl",
+    messages,
+    getSessionStats: () => ({ tokens: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 }, cost: 0.5 }),
+    subscribe(candidate) { listener = candidate; return () => { listener = undefined; }; },
+    async prompt() { markPromptStarted(); listener?.({ type: "turn_start" }); await promptGate; if (!promptAborted) listener?.({ type: "turn_end", message }); },
+    steer: async () => {},
+    abort: async () => { ownership.push("abort"); promptAborted = true; releasePrompt(); listener?.({ type: "turn_end", message }); },
+    dispose() {},
+  });
+  const tools: Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }> = [];
+  const commands: Array<{ handler: (args: string, ctx: unknown) => Promise<void> }> = [];
+  const baseTransport = testTransport(createSession);
+  const transport: import("../src/types.js").AgentTransport = { id: "local", async createSession(prepared, sessionContext) { const created = await baseTransport.createSession(prepared, sessionContext); return { ...created, suspendForHandoff: async () => { ownership.push("suspend"); }, resumeFromHandoff: async () => { ownership.push("resume"); } }; } };
+  let start: ((event: unknown, ctx: unknown) => Promise<void>) | undefined;
+  workflowExtension(testExtensionApi({ registerTool(tool: (typeof tools)[number]) { tools.push(tool); }, registerCommand(_name: string, options: (typeof commands)[number]) { commands.push(options); }, on(name: string, handler: unknown) { if (name === "session_start") start = handler as typeof start; }, sendMessage() {}, getThinkingLevel: () => "medium", getActiveTools: () => ["workflow"] }), home, undefined, transport);
+  let actionSettled: string | undefined;
+  let takeoverHandoff: import("../src/types.js").LiveSessionHandoff | undefined;
+  registerWorkflowExtension({ version: "1.0.0", headline: "Live takeover", agentAttemptActions: { holdTakeover: { label: "Hold live takeover", visible: (context) => context.liveSession !== undefined && context.handoff !== undefined, run: async (context) => {
+    const handoff = context.handoff;
+    const live = context.liveSession;
+    if (!handoff || !live) throw new Error("missing handoff");
+    takeoverHandoff = handoff;
+    const opening = handoff.request(async () => {
+      let suspended = false;
+      try {
+        await live.abort();
+        await live.suspendForHandoff?.();
+        suspended = true;
+        handoff.takeover();
+        markTakenOver();
+        await paneClosed;
+      } finally {
+        if (suspended) await live.resumeFromHandoff?.();
+      }
+    });
+    releasePrompt();
+    try { await opening; actionSettled = "resolved"; }
+    catch (error) { actionSettled = `rejected: ${String(error)}`; }
+  } } } });
+  const workflow = tools.find(({ name }) => name === "workflow");
+  const stop = tools.find(({ name }) => name === "workflow_stop");
+  const command = commands[0]?.handler;
+  assert.ok(workflow && stop && command && start);
+  const unhandled: unknown[] = [];
+  const observeUnhandled = (error: unknown): void => { unhandled.push(error); };
+  process.on("unhandledRejection", observeUnhandled);
+  try {
+    const context = { cwd: home, mode: "rpc", hasUI: true, model: { provider: "openai", id: "gpt" }, modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt" }] }, sessionManager: { getSessionId: () => "session" }, ui: { notify() {}, select: async (_title: string, options: string[]) => { if (options.some((option) => option.includes("handoff-stop"))) return actionSettled ? "Close" : options.find((option) => option.includes("handoff-stop")); if (options.includes("Agents...")) return actionSettled ? "Back" : "Agents..."; if (options.some((option) => option.startsWith("#1 "))) return options.find((option) => option.startsWith("#1 ")); if (options.includes("Hold live takeover")) return "Hold live takeover"; return "Back"; }, confirm: async () => false, input: async () => undefined } };
+    await start({}, context);
+    const running = await workflow.execute("id", { name: "handoff-stop", script: "return await agent('work');" }, new AbortController().signal, undefined, context) as { content: [{ text: string }] };
+    const runId = (JSON.parse(running.content[0].text) as { runId: string }).runId;
+    await promptStarted;
+    const navigating = executeCommand(command, "", context).then(() => "closed", (error: unknown) => `failed: ${String(error)}`);
+    await takenOver;
+    const stopping = stop.execute("id", { runId }).then(() => "stopped", (error: unknown) => `failed: ${String(error)}`);
+    let watchdog: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([stopping, new Promise<string>((resolve) => { watchdog = setTimeout(() => { resolve("hung"); }, 5_000); })]);
+    clearTimeout(watchdog);
+    assert.equal(outcome, "stopped", "workflow_stop must not wait for a takeover whose pane never finishes");
+    let navigatorWatchdog: NodeJS.Timeout | undefined;
+    const navigated = await Promise.race([navigating, new Promise<string>((resolve) => { navigatorWatchdog = setTimeout(() => { resolve("hung"); }, 5_000); })]);
+    clearTimeout(navigatorWatchdog);
+    assert.equal(navigated, "closed", "the picker that opened the takeover must return once the run is stopped");
+    assert.equal(actionSettled, "resolved", "a released takeover settles its caller instead of stranding it on the pane");
+    assert.deepEqual({ state: takeoverHandoff?.state, transferred: takeoverHandoff?.transferred }, { state: "completed", transferred: true }, "the stop releases the handoff it took over, exactly once");
+    const persisted = await new RunStore(home, "session", runId, home).load();
+    assert.equal(persisted.run.state, "stopped");
+    assert.deepEqual(persisted.run.agents.map(({ state: agentState }) => agentState), ["cancelled"]);
+    // Ownership is the pane's until the pane answers: Stop may not hand the transcript back
+    // behind the launch's back, and the launch's own release must still run exactly once.
+    assert.deepEqual(ownership, ["abort", "suspend"], "a released handoff must not resume a session the pane still owns");
+    failPane(new Error("pane died after the stop"));
+    await waitForIssue105(() => ownership.includes("resume"));
+    await new Promise<void>((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(ownership, ["abort", "suspend", "resume"], "session ownership returns exactly once, through the launch that took it");
+    assert.deepEqual(unhandled, [], "a launch that fails after the stop must be observed, not reported as an unhandled rejection");
+    assert.equal(takeoverHandoff?.state, "completed", "a late pane failure must not move a released handoff out of its terminal state");
+  } finally { process.off("unhandledRejection", observeUnhandled); }
 });
 void test("TUI navigator exposes agent-scoped worktree actions without transcript actions", async () => {
   const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-agent-actions-"));

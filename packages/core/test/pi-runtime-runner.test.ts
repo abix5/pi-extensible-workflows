@@ -7,7 +7,7 @@ import { createRuntimeHandoffAdapter } from "../src/pi-runtime-adapter.js";
 import { createPiRuntimeAgentRunner, runtimeToolFromPiDefinition } from "../src/pi-runtime-runner.js";
 import type { RuntimeAgentRunRequest, RuntimeTool } from "../src/runtime/agent-runner.js";
 import type { AgentTransport, AgentTransportContext, PreparedAgentSession, WorkflowAgentMessage, WorkflowAgentSession, WorkflowAgentSessionEvent, WorkflowAgentTurnResult } from "../src/types.js";
-import { testExtensionContext } from "./support.js";
+import { testExtensionContext, waitForIssue105 } from "./support.js";
 type SessionPrompt = (text: string, emit: (event: WorkflowAgentSessionEvent) => void) => Promise<WorkflowAgentTurnResult>;
 function sessionFor(prompt: SessionPrompt, options: { tools?: readonly string[]; lastAssistant?: () => WorkflowAgentMessage | undefined; abort?: () => Promise<void>; steer?: (message: string) => Promise<void>; dispose?: () => Promise<void>; stats?: { tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number }; cost: number }; getStats?: () => { tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number }; cost: number } } ): WorkflowAgentSession {
   let listener: ((event: WorkflowAgentSessionEvent) => void) | undefined;
@@ -334,4 +334,69 @@ void test("Pi runtime runner keeps a provider pause outside the attempt deadline
   const result = await runner.run(requestFor(controller.signal, { timeoutMs: 10, onProviderLimit: async () => { await new Promise<void>((resolve) => setTimeout(resolve, 20)); } }));
   assert.equal(result.value, "done");
   assert.equal(prompts, 2);
+});
+void test("Pi runtime runner aborts a turn it started on an already cancelled attempt", async () => {
+  const events: string[] = [];
+  let closePane: () => void = () => undefined;
+  const paneClosed = new Promise<void>((resolve) => { closePane = resolve; });
+  // A handoff session parks its turn on an external process; only abort() ends that wait,
+  // so a cancellation that skips abort leaves the process running and the turn parked.
+  const session = sessionFor(async () => { events.push("prompt-start"); await paneClosed; events.push("prompt-end"); return {}; }, {
+    abort: async () => { events.push("abort"); closePane(); },
+    dispose: async () => { events.push("dispose"); },
+  });
+  const { runner, controller } = runnerFor(session);
+  // Cancellation lands after the session exists and before the first turn is awaited.
+  const running = runner.run(requestFor(controller.signal, { onControl: async () => { controller.abort(); } }));
+  await assert.rejects(running, (error: unknown) => error instanceof Error && "code" in error && (error as { code?: unknown }).code === "CANCELLED");
+  assert.ok(events.includes("abort"), `cancellation must abort the turn it started, saw ${events.join(",")}`);
+  await waitForIssue105(() => events.includes("prompt-end"));
+});
+void test("Pi runtime runner settles a cancelled turn whose session never finishes tearing down", async () => {
+  const events: string[] = [];
+  let started: () => void = () => undefined;
+  const promptStarted = new Promise<void>((resolve) => { started = resolve; });
+  const wedged = new Promise<void>(() => undefined);
+  // Closing an external pane goes through a channel that can wedge; the host must not.
+  const session = sessionFor(async () => { started(); return new Promise<WorkflowAgentTurnResult>(() => undefined); }, {
+    abort: () => { events.push("abort"); return wedged; },
+    dispose: () => { events.push("dispose"); return wedged; },
+  });
+  const { runner, controller } = runnerFor(session);
+  const running = runner.run(requestFor(controller.signal));
+  await promptStarted;
+  controller.abort();
+  let watchdog: NodeJS.Timeout | undefined;
+  const outcome = await Promise.race([
+    running.then(() => "resolved", (error: unknown) => error instanceof Error && "code" in error && (error as { code?: unknown }).code === "CANCELLED" ? "cancelled" : `other: ${String(error)}`),
+    new Promise<string>((resolve) => { watchdog = setTimeout(() => { resolve("hung"); }, 2_000); }),
+  ]);
+  clearTimeout(watchdog);
+  assert.equal(outcome, "cancelled", `cancellation must not wait for teardown, saw ${events.join(",")}`);
+  assert.deepEqual(events, ["abort", "dispose"]);
+});
+void test("Pi runtime runner settles when cancellation arrives while a timed-out turn is still aborting", async () => {
+  let started: () => void = () => undefined;
+  const promptStarted = new Promise<void>((resolve) => { started = resolve; });
+  const wedged = new Promise<void>(() => undefined);
+  let abortStarted: () => void = () => undefined;
+  const aborting = new Promise<void>((resolve) => { abortStarted = resolve; });
+  const session = sessionFor(async () => { started(); return new Promise<WorkflowAgentTurnResult>(() => undefined); }, {
+    abort: () => { abortStarted(); return wedged; },
+    dispose: () => wedged,
+  });
+  const { runner, controller } = runnerFor(session);
+  const running = runner.run(requestFor(controller.signal, { timeoutMs: 20 }));
+  await promptStarted;
+  // The deadline wins the race, so the runner is waiting on abort when Stop arrives.
+  await aborting;
+  controller.abort();
+  let watchdog: NodeJS.Timeout | undefined;
+  const outcome = await Promise.race([
+    running.then(() => "resolved", (error: unknown) => error instanceof Error && "code" in error ? String((error as { code?: unknown }).code) : `other: ${String(error)}`),
+    new Promise<string>((resolve) => { watchdog = setTimeout(() => { resolve("hung"); }, 2_000); }),
+  ]);
+  clearTimeout(watchdog);
+  // The stop that released the wait is what ended the attempt, so it names the failure.
+  assert.equal(outcome, "CANCELLED", "a Stop during timeout teardown must release the attempt");
 });

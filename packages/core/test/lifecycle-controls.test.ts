@@ -295,6 +295,38 @@ void test("workflow_stop reports unknown and terminal runs and persists cancella
   const stoppedAgain = (await stop.execute("id", { runId: activeRunId })) as { content: [{ text: string }] };
   assert.deepEqual(JSON.parse(stoppedAgain.content[0].text), { runId: activeRunId, state: "stopped", stopped: false, reason: "already_terminal" });
 });
+void test("workflow_stop settles while a live agent session is still tearing down", async () => {
+  const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-stop-wedged-teardown-"));
+  const tools: Array<{ name: string; execute: (...args: unknown[]) => Promise<unknown> }> = [];
+  let agentStarted!: () => void;
+  const started = new Promise<void>((resolve) => { agentStarted = resolve; });
+  const wedged = new Promise<void>(() => {});
+  let abortRequested = false;
+  // A handoff session parks its turn on an external process and tears that process
+  // down through a channel that can wedge. Stop is a person waiting at a prompt: it
+  // must reach the session's abort and then settle on its own schedule, never on the
+  // session's.
+  const createSession = async (): Promise<TestPiSession> => ({ transport: "local", session: { transport: "local", sessionId: "wedged-teardown-session", locator: { sessionFile: "/sessions/wedged-teardown.jsonl" } }, messages: [], getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, cost: 0 }), prompt: async () => { agentStarted(); await wedged; }, steer: async () => {}, abort: async () => { abortRequested = true; await wedged; }, dispose: async () => wedged });
+  let start: ((event: unknown, ctx: unknown) => Promise<void>) | undefined;
+  workflowExtension(testExtensionApi({ registerTool(tool: (typeof tools)[number]) { tools.push(tool); }, registerCommand() {}, on(name: string, handler: unknown) { if (name === "session_start") start = handler as typeof start; }, sendMessage() {}, getThinkingLevel: () => "medium", getActiveTools: () => ["workflow"] }), home, async () => {}, testTransport(createSession));
+  const workflow = tools.find(({ name }) => name === "workflow");
+  const stop = tools.find(({ name }) => name === "workflow_stop");
+  assert.ok(workflow && stop && start);
+  const context = { cwd: home, hasUI: false, model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } };
+  await start({}, context);
+  const running = await workflow.execute("id", { name: "wedged-teardown-stop", script: "return await agent('wait');" }, new AbortController().signal, undefined, context) as { content: [{ text: string }] };
+  const runId = (JSON.parse(running.content[0].text) as { runId: string }).runId;
+  await started;
+  const stopping = stop.execute("id", { runId }).then(() => "stopped", (error: unknown) => `failed: ${String(error)}`);
+  let watchdog: NodeJS.Timeout | undefined;
+  const outcome = await Promise.race([stopping, new Promise<string>((resolve) => { watchdog = setTimeout(() => { resolve("hung"); }, 5_000); })]);
+  clearTimeout(watchdog);
+  assert.equal(outcome, "stopped", "workflow_stop must not wait for a session whose teardown never finishes");
+  assert.equal(abortRequested, true, "cancellation must reach the live session");
+  const persisted = await new RunStore(home, "session", runId, home).load();
+  assert.equal(persisted.run.state, "stopped");
+  assert.deepEqual(persisted.run.agents.map(({ state }) => state), ["cancelled"]);
+});
 void test("cold resume does not duplicate the phase recorded before interruption", async () => {
   type Tool = { name: string; execute: (...args: unknown[]) => Promise<unknown> };
   const home = mkdtempSync(join(tmpdir(), "pi-extensible-workflows-phase-cold-resume-"));

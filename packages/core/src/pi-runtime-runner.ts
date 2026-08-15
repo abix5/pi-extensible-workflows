@@ -125,11 +125,75 @@ export function normalizePiRuntimeError(error: unknown, signal: AbortSignal, set
   return new WorkflowError(signal.aborted && setupFailed ? "CANCELLED" : "AGENT_FAILED", errorText(error));
 }
 
+/**
+ * Starts session teardown and stops waiting for it as soon as the attempt is cancelled.
+ *
+ * A session is free to hand its turn to something outside this process — a pane, a live
+ * takeover — and to close that thing through a channel that can wedge. Cancellation has a
+ * person waiting behind it: workflow Stop blocks until every agent settles, so a host that
+ * waits for such a teardown suspends the session that asked for the stop. A deadline has no
+ * such waiter and may wait, until a Stop arrives and takes the wait away.
+ *
+ * A caller that owns the teardown's outcome asks for it with `reportFailure`; a failure
+ * still yields to cancellation, because by then the attempt has a result to hand back and
+ * a stop to answer.
+ */
+async function detachOnCancel(signal: AbortSignal, teardown: Promise<void>, reportFailure = false): Promise<void> {
+  let failure: { error: unknown } | undefined;
+  const quiet = teardown.catch((error: unknown) => { failure = { error }; });
+  if (signal.aborted) return;
+  let release: () => void = () => undefined;
+  const cancelled = new Promise<void>((resolve) => { release = resolve; });
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    const torndown = await Promise.race([quiet.then(() => true), cancelled.then(() => false)]);
+    if (reportFailure && torndown && failure) throw failure.error;
+  } finally { signal.removeEventListener("abort", release); }
+}
+
+/**
+ * Hands back the session the transport is creating, or gives the creation up on cancellation.
+ *
+ * Acquiring the session is the one wait the runner takes before it owns anything it could
+ * stop, and a transport that reaches a pane, a daemon, or a remote host may stay in it with
+ * no deadline of its own. Workflow Stop waits for every agent to settle inside the command
+ * handler of the user's own session, so that wait is the user's wait. Cancellation ends it
+ * here, and ownership of whatever the transport produces afterwards ends with it: a session
+ * that arrives late is closed by this function, once, because the attempt that asked for it
+ * is already gone, and a creation that fails late is observed by it, because an unobserved
+ * rejection reaches the host as an unhandledRejection. Without cancellation nothing changes
+ * — the session is handed over and a creation failure stays the attempt's own error.
+ */
+async function acquireSession(signal: AbortSignal, creation: Promise<WorkflowAgentSession>): Promise<WorkflowAgentSession> {
+  const settled = creation.then((session) => ({ ok: true as const, session }), (error: unknown) => ({ ok: false as const, error }));
+  if (!signal.aborted) {
+    let release: () => void = () => undefined;
+    const cancelled = new Promise<undefined>((resolve) => { release = () => { resolve(undefined); }; });
+    signal.addEventListener("abort", release, { once: true });
+    let outcome: Awaited<typeof settled> | undefined;
+    try { outcome = await Promise.race([settled, cancelled]); }
+    finally { signal.removeEventListener("abort", release); }
+    if (outcome) {
+      if (!outcome.ok) throw outcome.error;
+      return outcome.session;
+    }
+  }
+  void settled.then((outcome) => { if (outcome.ok) void outcome.session.dispose().catch(() => undefined); });
+  throw new WorkflowError("CANCELLED", "Agent cancelled");
+}
+
 async function withTimeout(work: Promise<{ assistant?: WorkflowAgentMessage }>, timeoutMs: number | null | undefined, signal: AbortSignal, session: WorkflowAgentSession): Promise<{ assistant?: WorkflowAgentMessage }> {
-  if (signal.aborted) throw new WorkflowError("CANCELLED", "Agent cancelled");
   let timer: NodeJS.Timeout | undefined;
   let abort: (() => void) | undefined;
-  const state = { interrupted: false };
+  // The turn is already running when this function is entered, so a signal that fired
+  // first is not a reason to walk away untidily: an abandoned turn keeps whatever the
+  // session handed it to running, with nobody left to stop it.
+  // Every exit below may be taken before the race observes `work`, and a turn asked to
+  // stop commonly fails on the way out; an unobserved rejection reaches the host as an
+  // unhandledRejection and takes the whole process down. The race still sees the original
+  // rejection, so this observes the failure without owning it.
+  void work.catch(() => undefined);
+  const state = { interrupted: signal.aborted };
   const timeout = timeoutMs === undefined || timeoutMs === null ? new Promise<never>(() => undefined) : new Promise<never>((_, reject) => {
     timer = setTimeout(() => { state.interrupted = true; reject(new WorkflowError("AGENT_TIMEOUT", "Agent attempt timed out")); }, timeoutMs);
   });
@@ -138,11 +202,12 @@ async function withTimeout(work: Promise<{ assistant?: WorkflowAgentMessage }>, 
     signal.addEventListener("abort", abort, { once: true });
   });
   try {
+    if (signal.aborted) throw new WorkflowError("CANCELLED", "Agent cancelled");
     return await Promise.race([work, timeout, cancelled]);
   } finally {
     if (timer) clearTimeout(timer);
     if (abort) signal.removeEventListener("abort", abort);
-    if (state.interrupted) await session.abort();
+    if (state.interrupted) await detachOnCancel(signal, session.abort());
   }
 }
 
@@ -263,7 +328,7 @@ export class PiRuntimeAgentRunner implements RuntimeAgentRunner {
     const throwIfCancelled = (): void => { if (request.signal.aborted) throw new WorkflowError("CANCELLED", "Agent cancelled"); };
 
     try {
-      session = await this.#options.transport.createSession(preparedForSession, this.#options.context);
+      session = await acquireSession(request.signal, this.#options.transport.createSession(preparedForSession, this.#options.context));
       if (session.reference.transport !== this.#options.transport.id) {
         const actualTransport = session.reference.transport;
         disposeStarted = true;
@@ -391,7 +456,9 @@ export class PiRuntimeAgentRunner implements RuntimeAgentRunner {
       successfulInvocation = true;
       await callbacks?.onComplete?.(result, session);
       disposeStarted = true;
-      await session.dispose();
+      // Finalization is teardown as well: a Stop landing between the result and the close
+      // must not inherit a close that never answers, and the result is already earned.
+      await detachOnCancel(request.signal, session.dispose(), true);
       session = undefined;
       return result;
     } catch (error) {
@@ -417,7 +484,7 @@ export class PiRuntimeAgentRunner implements RuntimeAgentRunner {
           catch (failure) { callbackFailure = failure; }
         }
         if (!disposeStarted) {
-          await activeSession.dispose().catch(() => undefined);
+          await detachOnCancel(request.signal, activeSession.dispose());
         }
         if (callbackFailure !== undefined) throw callbackFailure instanceof Error ? callbackFailure : new Error(errorText(callbackFailure));
       }

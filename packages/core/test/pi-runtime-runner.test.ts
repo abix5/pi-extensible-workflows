@@ -400,3 +400,25 @@ void test("Pi runtime runner settles when cancellation arrives while a timed-out
   // The stop that released the wait is what ended the attempt, so it names the failure.
   assert.equal(outcome, "CANCELLED", "a Stop during timeout teardown must release the attempt");
 });
+void test("Pi runtime runner keeps a finished result when a stop lands on finalization teardown", async () => {
+  let disposals = 0;
+  const wedged = new Promise<void>(() => undefined);
+  // The work is done and the result is in hand; only the session's own closing remains,
+  // and that runs through a channel that can wedge. A Stop arriving in that window has a
+  // person waiting at a prompt behind it.
+  const session = sessionFor(async () => ({ assistant: { role: "assistant", content: [{ type: "text", text: "done" }] } }), {
+    dispose: () => { disposals += 1; return wedged; },
+  });
+  let stop: () => void = () => undefined;
+  const { runner, controller } = runnerFor(session, undefined, undefined, { onBeforeComplete: () => { stop(); } });
+  stop = () => { controller.abort(); };
+  const running = runner.run(requestFor(controller.signal));
+  let watchdog: NodeJS.Timeout | undefined;
+  const outcome = await Promise.race([
+    running.then((result) => `value: ${JSON.stringify(result.value)}`, (error: unknown) => `rejected: ${String(error)}`),
+    new Promise<string>((resolve) => { watchdog = setTimeout(() => { resolve("hung"); }, 2_000); }),
+  ]);
+  clearTimeout(watchdog);
+  assert.equal(outcome, `value: ${JSON.stringify("done")}`, "a stop during finalization must not wait for a teardown that never finishes");
+  assert.equal(disposals, 1);
+});

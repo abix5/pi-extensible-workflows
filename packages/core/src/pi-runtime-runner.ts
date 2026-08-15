@@ -133,15 +133,22 @@ export function normalizePiRuntimeError(error: unknown, signal: AbortSignal, set
  * person waiting behind it: workflow Stop blocks until every agent settles, so a host that
  * waits for such a teardown suspends the session that asked for the stop. A deadline has no
  * such waiter and may wait, until a Stop arrives and takes the wait away.
+ *
+ * A caller that owns the teardown's outcome asks for it with `reportFailure`; a failure
+ * still yields to cancellation, because by then the attempt has a result to hand back and
+ * a stop to answer.
  */
-async function detachOnCancel(signal: AbortSignal, teardown: Promise<void>): Promise<void> {
-  const quiet = teardown.catch(() => undefined);
+async function detachOnCancel(signal: AbortSignal, teardown: Promise<void>, reportFailure = false): Promise<void> {
+  let failure: { error: unknown } | undefined;
+  const quiet = teardown.catch((error: unknown) => { failure = { error }; });
   if (signal.aborted) return;
   let release: () => void = () => undefined;
   const cancelled = new Promise<void>((resolve) => { release = resolve; });
   signal.addEventListener("abort", release, { once: true });
-  try { await Promise.race([quiet, cancelled]); }
-  finally { signal.removeEventListener("abort", release); }
+  try {
+    const torndown = await Promise.race([quiet.then(() => true), cancelled.then(() => false)]);
+    if (reportFailure && torndown && failure) throw failure.error;
+  } finally { signal.removeEventListener("abort", release); }
 }
 
 async function withTimeout(work: Promise<{ assistant?: WorkflowAgentMessage }>, timeoutMs: number | null | undefined, signal: AbortSignal, session: WorkflowAgentSession): Promise<{ assistant?: WorkflowAgentMessage }> {
@@ -406,7 +413,9 @@ export class PiRuntimeAgentRunner implements RuntimeAgentRunner {
       successfulInvocation = true;
       await callbacks?.onComplete?.(result, session);
       disposeStarted = true;
-      await session.dispose();
+      // Finalization is teardown as well: a Stop landing between the result and the close
+      // must not inherit a close that never answers, and the result is already earned.
+      await detachOnCancel(request.signal, session.dispose(), true);
       session = undefined;
       return result;
     } catch (error) {

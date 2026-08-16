@@ -225,6 +225,21 @@ void test("registers the workflow tool, command, and conditional skill", async (
   assert.equal("workflow" in WORKFLOW_TOOL_PARAMETERS.properties, false);
   assert.deepEqual(WORKFLOW_TOOL_PARAMETERS.required, ["name"]);
   assert.equal("args" in WORKFLOW_TOOL_PARAMETERS.properties, true);
+  const budgetSchema = WORKFLOW_TOOL_PARAMETERS.properties.budget as { type?: string; properties?: Record<string, { type?: string; properties?: Record<string, { type?: string; minimum?: number }>; additionalProperties?: boolean }>; additionalProperties?: boolean };
+  assert.equal(budgetSchema.type, "object");
+  assert.equal(budgetSchema.additionalProperties, false);
+  assert.deepEqual(Object.keys(budgetSchema.properties ?? {}).sort(), ["agentLaunches", "costUsd", "durationMs", "tokens"]);
+  for (const dimension of Object.values(budgetSchema.properties ?? {})) {
+    assert.equal(dimension.type, "object");
+    assert.equal(dimension.additionalProperties, false);
+    assert.deepEqual(Object.keys(dimension.properties ?? {}).sort(), ["hard", "soft"]);
+    for (const limit of Object.values(dimension.properties ?? {})) {
+      assert.equal(limit.type, "number");
+      assert.equal(limit.minimum, 0);
+    }
+  }
+  const resumeBudgetSchema = (tools.find(({ name }) => name === "workflow_resume") as unknown as { parameters: { properties: { budget: unknown } } }).parameters.properties.budget;
+  assert.deepEqual(resumeBudgetSchema, budgetSchema);
   await assert.rejects(tool.execute("id", { name: "missing-source" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_SYNTAX");
   await assert.rejects(tool.execute("id", { name: "both", script: "return true", scriptPath: "missing.js" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_METADATA");
   await assert.rejects(tool.execute("id", { name: " ", script: "return true" }, new AbortController().signal, undefined, { model: { provider: "openai", id: "gpt" }, sessionManager: { getSessionId: () => "session" } }), (error: unknown) => error instanceof WorkflowError && error.code === "INVALID_METADATA");

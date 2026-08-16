@@ -133,6 +133,12 @@ export function formatWorkflowPreview(args: { script?: unknown; scriptPath?: unk
 export const WORKFLOW_TOOL_LABEL = "Workflow";
 export const WORKFLOW_TOOL_DESCRIPTION = "Run a deterministic JavaScript workflow with a named inline or file-backed parallel-to-summary path by default"
 export const WORKFLOW_TOOL_PROMPT_SNIPPET = "Run a deterministic, resumable JavaScript workflow. Prefer a named inline script that fans out independent work with parallel(...), awaits the keyed results before interpolating them into one summarizing agent(...), and returns. Provide exactly one of script or scriptPath and a non-empty name. Registered catalog functions are available as globals inside the script; call them there, for example return await someFunction(args). Advanced controls include registered functions, outputSchema, budgets, checkpoints, worktrees, retry/resume, CLI export, and pipelines. Runs are in the background by default; completion arrives as a follow-up message. Set foreground: true when the caller must wait for the final value. Manage runs from the interactive /workflow picker; use workflow_status, workflow_resume, workflow_retry, workflow_stop, and workflow_respond for explicit tool controls. If a foreground call detaches before its result is accepted, its terminal success or failure is promoted to one follow-up message. Foreground results include the completed run ID. Recovery inherits the source launch mode; legacy snapshots without launchMode recover in the background. Set foreground: true or false on workflow_resume/workflow_retry to override it; foreground recovery waits for terminal value and run details, while background recovery returns immediately and delivers completion or failure as a follow-up. After failure follow-ups, especially CANCELLED or interrupted runs, call workflow_status({ runId }) before recovery or replacement work, then pass its state as expectedState to workflow_retry/workflow_resume so recovery cannot act on a state that changed. Recovery map: agent(..., { retries }) reruns one agent call in the same run for transient failures; workflow_retry({ runId, expectedState?, foreground? }) replays a failed run into a child; workflow_resume({ runId, expectedState?, budget?, foreground? }) continues a budget_exhausted run; parentRunId on a new launch only borrows named worktrees and never replays or resumes."
+const WORKFLOW_BUDGET_PARAMETERS = Type.Object({
+  tokens: Type.Optional(Type.Object({ soft: Type.Optional(Type.Number({ minimum: 0 })), hard: Type.Optional(Type.Number({ minimum: 0 })) }, { additionalProperties: false })),
+  costUsd: Type.Optional(Type.Object({ soft: Type.Optional(Type.Number({ minimum: 0 })), hard: Type.Optional(Type.Number({ minimum: 0 })) }, { additionalProperties: false })),
+  durationMs: Type.Optional(Type.Object({ soft: Type.Optional(Type.Number({ minimum: 0 })), hard: Type.Optional(Type.Number({ minimum: 0 })) }, { additionalProperties: false })),
+  agentLaunches: Type.Optional(Type.Object({ soft: Type.Optional(Type.Number({ minimum: 0 })), hard: Type.Optional(Type.Number({ minimum: 0 })) }, { additionalProperties: false })),
+}, { additionalProperties: false, description: "Advanced: optional aggregate soft and hard run budgets" });
 export const WORKFLOW_TOOL_PARAMETERS = Type.Object({
   name: Type.String({ description: "Required non-empty workflow name" }),
   description: Type.Optional(Type.String({ description: "Optional human-readable workflow description" })),
@@ -141,7 +147,7 @@ export const WORKFLOW_TOOL_PARAMETERS = Type.Object({
   args: Type.Optional(Type.Unknown({ description: "JSON-compatible values available inside the workflow script as args" })),
   foreground: Type.Optional(Type.Boolean({ description: "Wait for completion instead of the default background launch" })),
   concurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 16, description: "Advanced: optional per-run active-agent limit" })),
-  budget: Type.Optional(Type.Unknown({ description: "Advanced: optional aggregate soft and hard run budgets" })),
+  budget: Type.Optional(WORKFLOW_BUDGET_PARAMETERS),
   parentRunId: Type.Optional(Type.String({ description: "Advanced: terminal run whose named worktrees may be reused" })),
 }, { additionalProperties: false });
 export const WORKFLOW_STATUS_PARAMETERS = Type.Object({ runId: Type.String({ description: "Workflow run ID visible in the current project" }) }, { additionalProperties: false });
@@ -977,7 +983,7 @@ export default function workflowExtension(pi: WorkflowExtensionAPI, home?: strin
     name: "workflow_resume",
     label: "Workflow Resume",
     description: "Resume an exhausted workflow with unchanged or patched aggregate budgets",
-    parameters: Type.Object({ runId: Type.String(), expectedState: Type.Optional(Type.String({ description: "Persisted source state observed before recovery" })), budget: Type.Optional(Type.Unknown()), foreground: Type.Optional(Type.Boolean({ description: "Override the source launch mode for this recovery" })) }, { additionalProperties: false }),
+    parameters: Type.Object({ runId: Type.String(), expectedState: Type.Optional(Type.String({ description: "Persisted source state observed before recovery" })), budget: Type.Optional(WORKFLOW_BUDGET_PARAMETERS), foreground: Type.Optional(Type.Boolean({ description: "Override the source launch mode for this recovery" })) }, { additionalProperties: false }),
     async execute(_id, params, signal, _onUpdate, ctx) {
       try { const result = await recovery.resumeWorkflowRun(params.runId, params.budget, ctx, signal, params.foreground, true, params.expectedState); return { content: [{ type: "text" as const, text: completionControlContent(result) }], details: result }; }
       catch (error) { throw mainAgentError(error); }

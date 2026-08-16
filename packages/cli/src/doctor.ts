@@ -41,7 +41,7 @@ import {
   type WorkflowSettingsSources,
 } from "pi-extensible-workflows";
 import type { AgentDefinition } from "pi-extensible-workflows";
-import { loadingRegistry, type WorkflowRegistryApi } from "pi-extensible-workflows";
+import { loadingRegistry, resetWorkflowRegistryIfIdle, type WorkflowRegistryApi } from "pi-extensible-workflows";
 import { selectResourcesByLayers, unmatchedResourcePatterns } from "pi-extensible-workflows";
 
 export type DoctorSeverity = "error" | "warning";
@@ -178,23 +178,27 @@ async function discoverPi(cwd: string, agentDir: string): Promise<DoctorPiState>
     const model = availableModels[0] ?? allModels[0];
     if (!model) throw new Error("Pi has no models registered");
     const { session } = await createAgentSessionFromServices({ services, sessionManager: SessionManager.inMemory(), model });
-    const activeTools = session.agent.state.tools.map(({ name }) => name).filter((name) => name !== "workflow" && name !== "workflow_respond" && name !== "workflow_catalog");
-    const extensions = services.resourceLoader.getExtensions();
-    const skills = services.resourceLoader.getSkills().skills;
-    return {
-      trust: { required, trusted, source },
-      model: { provider: model.provider, model: model.id, thinking: session.thinkingLevel },
-      activeTools,
-      knownModels: allModels.map(({ provider, id }) => `${provider}/${id}`),
-      availableModels: availableModels.map(({ provider, id }) => `${provider}/${id}`),
-      extensions: extensions.extensions.map(({ resolvedPath }) => resolvedPath),
-      skills: skills.map(({ name }) => name),
-      extensionErrors: [
-        ...extensions.errors.map(({ path, error }) => ({ path, message: error })),
-        ...services.diagnostics.filter(({ type }) => type === "error").map(({ message }) => ({ message })),
-      ],
-      functions: registeredWorkflowFunctions(),
-    };
+    try {
+      const activeTools = session.agent.state.tools.map(({ name }) => name).filter((name) => name !== "workflow" && name !== "workflow_respond" && name !== "workflow_catalog");
+      const extensions = services.resourceLoader.getExtensions();
+      const skills = services.resourceLoader.getSkills().skills;
+      return {
+        trust: { required, trusted, source },
+        model: { provider: model.provider, model: model.id, thinking: session.thinkingLevel },
+        activeTools,
+        knownModels: allModels.map(({ provider, id }) => `${provider}/${id}`),
+        availableModels: availableModels.map(({ provider, id }) => `${provider}/${id}`),
+        extensions: extensions.extensions.map(({ resolvedPath }) => resolvedPath),
+        skills: skills.map(({ name }) => name),
+        extensionErrors: [
+          ...extensions.errors.map(({ path, error }) => ({ path, message: error })),
+          ...services.diagnostics.filter(({ type }) => type === "error").map(({ message }) => ({ message })),
+        ],
+        functions: registeredWorkflowFunctions(),
+      };
+    } finally {
+      await session.dispose();
+    }
   } finally {
     if (previousOffline === undefined) delete process.env.PI_OFFLINE;
     else process.env.PI_OFFLINE = previousOffline;
@@ -467,7 +471,9 @@ export async function doctor(options: DoctorOptions = {}): Promise<DoctorReport>
             const dynamic = await registry.resolveModelAliases({ cwd, projectTrusted: pi.trust.trusted, rootModel, knownModels, availableModels, signal: new AbortController().signal });
             roleAliases = { ...aliases, ...dynamic };
           }
-          roleInspection = await inspectRoleSession(cwd, agentDir, options.role, definition, activeRole.path, resourcePolicy, rootModel, [...activeTools], roleAliases, knownModels, availableModels, settingsPath, options.prompt ?? "", registry.agentSetupHooks(), diagnostics);
+          const setupHooks = registry.agentSetupHooks();
+          if (options.discoverPi === undefined) resetWorkflowRegistryIfIdle();
+          roleInspection = await inspectRoleSession(cwd, agentDir, options.role, definition, activeRole.path, resourcePolicy, rootModel, [...activeTools], roleAliases, knownModels, availableModels, settingsPath, options.prompt ?? "", setupHooks, diagnostics);
           if (roleInspection) diagnostics.push(...roleInspection.setup.diagnostics);
         } catch (error) { diagnostics.push(diagnostic("error", "ROLE_INSPECTION_MODEL", error instanceof Error ? error.message : String(error), activeRole.path)); }
       }

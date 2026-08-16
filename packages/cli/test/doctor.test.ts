@@ -122,6 +122,43 @@ void test("doctor discovers Pi through local auth, models, and trust fixtures", 
   assert.equal(doctorExitCode(report), 0);
 });
 
+void test("role-targeted doctor releases the discovery session before loading extensions again", async () => {
+  const paths = fixture();
+  writeFileSync(join(paths.cwd, ".pi", "settings.json"), "{}");
+  writeFileSync(join(paths.agentDir, "auth.json"), JSON.stringify({ fixture: { type: "api_key", key: "local-fixture" } }));
+  writeFileSync(join(paths.agentDir, "models.json"), JSON.stringify({ providers: { fixture: { baseUrl: "http://127.0.0.1:1/v1", api: "openai-completions", apiKey: "fixture", models: [{ id: "fixture-model", name: "Fixture model", input: ["text"], contextWindow: 1_024, maxTokens: 128 }] } } }));
+  writeFileSync(join(paths.agentDir, "trust.json"), JSON.stringify({ [realpathSync(paths.cwd)]: true }));
+  mkdirSync(join(paths.agentDir, "extensions"), { recursive: true });
+  const indexUrl = pathToFileURL(join(process.cwd(), "../core", "dist", "src", "index.js")).href;
+  writeFileSync(join(paths.agentDir, "extensions", "workflow-registration.ts"), `import { registerWorkflowExtension } from ${JSON.stringify(indexUrl)};
+export default function extension() {
+  registerWorkflowExtension({
+    version: "1.0.0",
+    headline: "Doctor session disposal fixture",
+    functions: {
+      doctorSessionProbe: {
+        description: "Probe",
+        input: { type: "object", additionalProperties: false },
+        output: { type: "boolean" },
+        run: () => true,
+      },
+    },
+    agentSetupHooks: {
+      doctorSessionSetup: { setup() {} },
+    },
+  });
+}
+`);
+  writeFileSync(join(paths.cwd, ".pi", "pi-extensible-workflows", "roles", "local.md"), "---\nmodel: fixture/fixture-model\ntools: [\"!*\", read]\n---\nLocal role");
+
+  const report = await withHomeAndCwd(paths.root, paths.cwd, () => doctor({ ...paths, role: "local" }));
+
+  assert.ok(report.functions.some(({ name }) => name === "doctorSessionProbe"));
+  assert.ok(report.roleInspection, JSON.stringify(report.diagnostics));
+  assert.equal(report.diagnostics.some(({ code, severity }) => code === "ROLE_INSPECTION" && severity === "error"), false, JSON.stringify(report.diagnostics));
+  assert.equal(doctorExitCode(report), 0, JSON.stringify(report.diagnostics));
+});
+
 void test("doctor reports malformed auth and trust discovery diagnostics", async () => {
   const cases = [
     ["auth.json", "{\n", /Expected property name/],
